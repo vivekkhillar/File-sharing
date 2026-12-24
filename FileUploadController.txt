@@ -1,0 +1,152 @@
+
+using Amazon.S3;
+using Amazon.S3.Model;
+using Microsoft.AspNetCore.Mvc;
+
+namespace webapisbucket.Controllers
+{
+    [ApiController]
+    [Route("api/[controller]")]
+    public class FileUploadController : ControllerBase
+    {
+        private readonly IAmazonS3 _s3Client;
+        private readonly IConfiguration _configuration;
+
+        public FileUploadController(
+            IAmazonS3 s3Client,
+            IConfiguration configuration)
+        {
+            _s3Client = s3Client;
+            _configuration = configuration;
+        }
+
+        [HttpPost("upload")]
+        [Consumes("multipart/form-data")]
+        public async Task<IActionResult> UploadFile(
+            IFormFile file,
+            CancellationToken cancellationToken)
+        {
+            if (file == null || file.Length == 0)
+            {
+                return BadRequest("Please select a file.");
+            }
+
+            var bucketName =
+                _configuration["AWS:AWS_BUCKET_NAME"];
+
+            if (string.IsNullOrWhiteSpace(bucketName))
+            {
+                return StatusCode(
+                    500, "AWS bucket name is missing.");
+            }
+
+            // Generate a unique object key
+            var fileKey =
+                $"{Guid.NewGuid()}{Path.GetExtension(file.FileName)}";
+
+            try
+            {
+                await using var stream = file.OpenReadStream();
+
+                var request = new PutObjectRequest
+                {
+                    BucketName = bucketName,
+                    Key = fileKey,
+                    InputStream = stream,
+                    ContentType = string.IsNullOrWhiteSpace(
+                        file.ContentType)
+                        ? "application/octet-stream"
+                        : file.ContentType
+                };
+
+                await _s3Client.PutObjectAsync(
+                    request, cancellationToken);
+
+                return Ok(new
+                {
+                    message = "File uploaded successfully",
+                    bucketName,
+                    fileKey
+                });
+            }
+            catch (AmazonS3Exception ex)
+            {
+                return StatusCode(500, new
+                {
+                    message = "Failed to upload file to S3",
+                    error = ex.Message
+                });
+            }
+        }
+
+
+        [HttpGet("download/{fileKey}")]
+        public async Task<IActionResult> DownloadFile(
+            string fileKey,
+            CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(fileKey) ||
+                fileKey.Contains('/') ||
+                fileKey.Contains('\\') ||
+                fileKey == "." ||
+                fileKey == "..")
+            {
+                return BadRequest("Invalid file key.");
+            }
+
+            var bucketName =
+                _configuration["AWS:AWS_BUCKET_NAME"];
+
+            if (string.IsNullOrWhiteSpace(bucketName))
+            {
+                return StatusCode(500, "AWS bucket name is missing.");
+            }
+
+            try
+            {
+                var request = new GetObjectRequest
+                {
+                    BucketName = bucketName,
+                    Key = fileKey
+                };
+
+                using var response = await _s3Client.GetObjectAsync(
+                    request, cancellationToken);
+
+                var memoryStream = new MemoryStream();
+
+                await response.ResponseStream.CopyToAsync(
+                    memoryStream, cancellationToken);
+
+                memoryStream.Position = 0;
+
+                var contentType = string.IsNullOrWhiteSpace(
+                    response.Headers.ContentType)
+                    ? "application/octet-stream"
+                    : response.Headers.ContentType;
+
+                var downloadFileName = Path.GetFileName(fileKey);
+
+                return File(
+                    memoryStream,
+                    contentType,
+                    downloadFileName);
+            }
+            catch (AmazonS3Exception ex)
+                when (ex.StatusCode == System.Net.HttpStatusCode.NotFound ||
+                      ex.ErrorCode == "NoSuchKey")
+            {
+                return NotFound("File not found in S3.");
+            }
+            catch (AmazonS3Exception ex)
+            {
+                return StatusCode(500, new
+                {
+                    message = "Failed to download file from S3.",
+                    error = ex.Message
+                });
+            }
+        }
+
+    }
+}
